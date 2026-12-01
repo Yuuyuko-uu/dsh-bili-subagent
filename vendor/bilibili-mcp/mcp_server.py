@@ -1816,7 +1816,12 @@ async def bili_received_at_and_likes() -> str:
 #                      "root_id":<根评论>,"target_reply_id":..,"title":"..","source_content":".."},
 #              "at_time" 或 "reply_time": ..}]}
 # 宿主只需要能看懂的几样：谁、在哪个视频、说了什么、要回哪一条。
-# business_id：1 视频 / 11 / 12 专栏 / 17 动态 —— 这里只处理 1（视频）。
+# business_id：1 视频 / 11 专栏 / 12 音频 / 17 动态。
+# ⚠️ 1.0.5：这张表只是备查，**别拿它当唯一依据** —— 接口自己给了 `business` 字符串
+#    （视频那类是「评论」，动态那类是「动态」），那才是权威的，宿主优先看它。
+#    这里只按 1 / 11 / 12 / 17 决定 bvid 要不要转：**只有视频（1）的 subject_id 是 aid**，
+#    能换成 BV 号；专栏是 cv 号、动态是动态号，都换不了，只能原样带出去。
+#    （以前注释写成「11 / 12 专栏」，把音频也算成专栏了；并且只转 1 号也没写清原因。）
 
 def _bvid_of(aid):
     """aid 转 bvid；转不了返回空串（不抛异常，别把整条消息搞没）"""
@@ -1845,8 +1850,13 @@ def _norm_feed(kind, raw):
                 "id": it.get("id"),
                 "mid": user.get("mid"),
                 "nickname": (user.get("nickname") or "").strip(),
+                # ⭐ 1.0.5：`business` / `subject` / `dynamic_id` 都带出去 ——
+                #   动态、专栏、音频的提醒没有 bvid，宿主得靠这几样才说得出「在哪一条上」。
+                "business": (inner.get("business") or "").strip(),
                 "business_id": bid,
+                "subject": subject,
                 "bvid": _bvid_of(subject) if bid == 1 else "",
+                "dynamic_id": str(subject) if bid == 17 and subject else "",
                 "aid": subject if bid == 1 else 0,
                 "title": (inner.get("title") or "").strip(),
                 "content": (inner.get("source_content") or "").strip(),

@@ -37,7 +37,7 @@ import { loginStart, loginPoll, saveCredential, renderQrPng } from './lib/login.
 import { ensureUv } from './lib/uvfetch.mjs'
 import { restorePythonPath, venvPythonPath } from './lib/platform-runtime.mjs'
 import { createSelfUpdate } from './lib/selfupdate.mjs'
-import { readWatchUnread, readAtReplies, deliverWatchBatch, createWatchTick, 私信有新 } from './lib/watch.mjs'
+import { readWatchUnread, readAtReplies, deliverWatchBatch, createWatchTick, 私信有新, 要不要看提醒 } from './lib/watch.mjs'
 
 export const name = 'bili-scroll'
 export const inject = ['webServer', 'tools', 'settings', 'subagents', 'agents', 'llm']
@@ -294,7 +294,15 @@ export function 拼提醒文案(items) {
       const 号 = x.楼
         ? '［rpid ' + x.楼 + (x.层 && Number(x.层) !== Number(x.楼) ? '　root ' + x.层 : '') + '］'
         : ''
-      return '· ' + 啥 + '｜' + (x.谁 || '有人') + (x.bv ? '（' + x.bv + '）' : '') + '：'
+      // ⭐ 1.0.5：动态 / 专栏 / 音频 里来的 @ 和回复**没有 BV 号**（上游本来就不给），
+      //   得把「在哪一条上」写出来，不然 agent 拿着这条也找不到地方。
+      const 在哪 = x.bv
+        ? '（' + x.bv + '）'
+        : (!x.标的 ? ''
+          : (Number(x.业务) === 17 ? '（动态 ' + x.标的 + '：https://t.bilibili.com/' + x.标的 + '）'
+            : (Number(x.业务) === 11 ? '（专栏 cv' + x.标的 + '）'
+              : (Number(x.业务) === 12 ? '（音频 au' + x.标的 + '）' : ''))))
+      return '· ' + 啥 + '｜' + (x.谁 || '有人') + 在哪 + '：'
         + (x.内容 || '（没文字）') + (x.ts ? '　' + 时刻(x.ts) : '') + 号
     }
     return '· 私信｜' + (x.谁 || '有人') + '：' + (x.内容 || '（没文字）')
@@ -303,6 +311,7 @@ export function 拼提醒文案(items) {
   // ⭐ 0.9.5：真有 rpid 时，末尾补一句「怎么回楼中楼」。
   //   递到会话里的只有这段文本，结构化字段带不过去，所以得让 agent 看见用法。
   const 有号 = (items || []).some((x) => Number(x.楼) > 0)
+  const 有非视频 = (items || []).some((x) => !x.bv && Number(x.业务) > 0)
   const 行们 = [
     '（B站 有人找你 —— 我刚看到的）',
     '',
@@ -312,6 +321,12 @@ export function 拼提醒文案(items) {
   if (有号) {
     行们.push('（想回在对方那条下面：用 `bili_reply`，bvid 用上面那个，rpid 用［］里的号；有 root 就一并带上。'
       + '不带 rpid 就变成在视频下发新评论 + 手动 @ 了。）')
+  }
+  if (有非视频) {
+    // ⭐ 1.0.5：动态 / 专栏 里的 @ 回不了 —— `bili_reply` 只认视频（bvid）。先说清楚，
+    //   免得 agent 拿着一个动态号去调 bili_reply，然后一直报参数错。
+    行们.push('（标着「动态 / 专栏 / 音频」的那几条，`bili_reply` 回不了 —— 它只认视频 BV 号。'
+      + '要回就打开上面那个链接回，或者先跟本人说一声再定。）')
   }
   行们.push('要不要回、要不要看，你定；我只是先把话带到。')
   // 一条都没有时别留一串空行（以前 [] 会拼出三个连续换行）
@@ -2401,10 +2416,13 @@ export function apply(ctx, config) {
   }
 
   /** @ / 回复那一路：跟「每轮顺手看一眼」共用一份账（inbox.json），所以不会两边重复提 */
-  async function 收提醒(feed) {
+  async function 收提醒(feed, { 最早 = 0 } = {}) {
     const box = readJson(inboxFile, { seen: {} })
     if (!box.seen || typeof box.seen !== 'object') box.seen = {}
     for (const it of await pullAtReplies({ strict: true })) {
+      // ⭐ 1.0.5：全扫那一趟会看到「从没提过」的老通知（可能是几周前的）。
+      //   提醒是当场的事，把陈年老账翻出来通知一遍没意义 —— 全扫只捞最近的（默认 72 小时）。
+      if (最早 && Number(it.at || 0) && Number(it.at || 0) < 最早) continue
       const k = 收件键(it)
       const rec = box.seen[k]
       if (rec && Number(rec.n || 0) >= 1) continue    // 提过就不再提（这条只报一次，不像"没回再提"）
@@ -2415,6 +2433,10 @@ export function apply(ctx, config) {
         bv: String(it.bvid || ''),
         ts: Number(it.at) || 0,
         种类: String(it.kind || ''),
+        // ⭐ 1.0.5：动态 / 专栏 / 音频 的提醒没有 bvid，得把「哪一类、在哪一条」带出去，
+        //   拼文案时才说得出「在哪」。
+        业务: Number(it.business_id) || 0,
+        标的: it.dynamic_id || it.subject || 0,
         // ⭐ 0.9.5：把「要回哪一条」的 id 也带上 —— 不然 agent 只能去视频下发新评论 + 手动 @，
         //   没法回在对方那条下面（楼中楼）。上游 `_norm_feed()` 早就有这两个字段了，是这里丢的。
         楼: Number(it.rpid) || 0,
@@ -2439,7 +2461,12 @@ export function apply(ctx, config) {
     //     而私信列表自己的 unread 是准的。所以私信这一路改成问会话列表；
     //     @ / 回复那两项照旧（那两项是好的）。
     const 数 = await readWatchUnread(call)
-    const 有动静 = 要提醒 && (Number(数.at || 0) > 0 || Number(数.recv_reply || 0) > 0)
+    // ⭐ 1.0.5：门槛以前只认 `at` 和 `recv_reply` 两项 —— 动态那类的 @ / 回复不一定落进这两个数，
+    //   于是一个请求都不发，提醒永远递不上来（用户报「动态收不到提醒」就是这个）。
+    //   现在几个计数一起看，全报 0 也每 10 分钟硬扫一遍 —— 口径和理由都在 `要不要看提醒()` 里。
+    const 判提醒 = 要不要看提醒(数, { 上次全扫: Number(readJson(watchFile, {}).全扫At || 0) })
+    const 该全扫 = 判提醒.该全扫
+    const 有动静 = 要提醒 && 判提醒.要跑
     let 私信会话 = null
     let 有私信 = false
     if (要私信) {
@@ -2468,7 +2495,15 @@ export function apply(ctx, config) {
       try { await 收私信(私信, 私信会话) } catch (e) { log('提醒：私信那一路出错 ' + (e?.message ?? e)) }
     }
     if (有动静) {
-      try { await 收提醒(提醒) } catch (e) { log('提醒：@ 那一路出错 ' + (e?.message ?? e)) }
+      // 全扫这一趟，不管读没读到东西都记一笔时间 —— 不然工具一直报错时，每 15 秒就重扫一遍
+      if (该全扫) {
+        try { writeJson(watchFile, { ...readJson(watchFile, { seen: {} }), 全扫At: Date.now() }) }
+        catch (e) { log('提醒：全扫时间没记上 ' + (e?.message ?? e)) }
+      }
+      try {
+        // 全扫只捞最近三天的（`at` 是秒），别把几周前没提过的老通知一次性翻出来
+        await 收提醒(提醒, { 最早: 该全扫 ? Math.floor((Date.now() - 72 * 3600 * 1000) / 1000) : 0 })
+      } catch (e) { log('提醒：@ 那一路出错 ' + (e?.message ?? e)) }
     }
     await deliverWatchBatch({
       privateMessages: 私信,

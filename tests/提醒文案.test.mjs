@@ -45,6 +45,23 @@ test('私信那条不受影响（它本来就没有 rpid）', () => {
   assert.equal(文.includes('rpid'), false)
 })
 
+// ⭐ 1.0.5（用户报的「动态收不到提醒」）：动态 / 专栏 里的 @ 没有 BV 号，
+//   以前拼出来只有「有人 @ 你｜某人：…」，agent 拿着找不到是哪一条。
+test('动态里的 @ 要写出动态号和链接', () => {
+  const 文 = 拼提醒文案([一条({ bv: '', 业务: 17, 标的: '998877' })])
+  assert.match(文, /动态 998877/, '要写上是哪条动态')
+  assert.match(文, /t\.bilibili\.com\/998877/, '要给出能打开的位置')
+  assert.match(文, /回不了/, '要说清楚 bili_reply 回不了动态，别让 agent 白试')
+})
+
+test('专栏里的写 cv 号，视频那条不受影响', () => {
+  const 专栏 = 拼提醒文案([一条({ bv: '', 业务: 11, 标的: '654321' })])
+  assert.match(专栏, /专栏 cv654321/)
+  const 视频 = 拼提醒文案([一条()])
+  assert.match(视频, /BV1CFnq68End/)
+  assert.equal(视频.includes('回不了'), false, '纯视频的提醒不该出现那句免责')
+})
+
 test('一条都没有时不炸，也不出空行堆', () => {
   const 文 = 拼提醒文案([])
   assert.equal(typeof 文, 'string')
