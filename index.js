@@ -369,6 +369,40 @@ export function 造子代理参数(模式, 基 = {}) {
   return null
 }
 
+/**
+ * ⭐ 2026-12-01：会话 / agent 的身份，**每一项读取都 try**。
+ *
+ * 这台 DSH 上 `agent.id` 是 getter，内部读 `session.id`；会话没就绪时这一读就抛
+ * `Cannot read properties of undefined (reading 'id')`。scanWith 里原来那两句
+ * `if (!父 || !父.id)` 正好裸读它，于是整条 bili_scan 在打出任何一条日志之前就死掉
+ * （只在调用方留一句「派子代理失败：Cannot read properties of undefined (reading 'id')」）。
+ */
+export function sessionIdOf(session) {
+  if (!session) return ''
+  for (const k of ['id', 'sessionId', 'key', 'sessionKey', 'sid']) {
+    try { const v = session[k]; if (typeof v === 'string' && v) return v } catch {}
+  }
+  return ''
+}
+
+/**
+ * 会话 id 有两种写法（`xxx` / `session-xxx`），字面比较会出「明明选的是这间，却说它没醒着」。
+ * 比较一律先去掉前缀。
+ */
+export function 会话键(v) {
+  const s = String(v == null ? '' : v).trim()
+  return s.startsWith('session-') ? s.slice('session-'.length) : s
+}
+
+/**
+ * 这个 agent / session 能不能拿到身份。
+ * 读身份永远走 {@link sessionIdOf}（里面每项 try），**不要直接读 `x.id`**。
+ */
+export function 会话有身份(x) {
+  if (!x) return false
+  return Boolean(sessionIdOf(x.session) || sessionIdOf(x))
+}
+
 export function apply(ctx, config) {
   const pluginDir = dirname(fileURLToPath(import.meta.url))
   // ⭐ 自己的版本号（从 package.json 读，设置页要显示它）
@@ -989,7 +1023,11 @@ export function apply(ctx, config) {
       return { ok: false, error: '派活失败：' + (e?.message ?? e) }
     }
     await 等
-    const 出 = 读会话日志最后一句话(sid)
+    // ⚠️ 2026-12-01：这里原来写的是「读会话日志最后一句话」，但真正定义的函数叫
+    //    「读会话最后一句话」（少两个字）⇒ 每次走到兜底派活都抛 ReferenceError，
+    //    而且这一句没被 try 包住，直接把整条 bili_scan 打成"派子代理失败"。
+    let 出 = ''
+    try { 出 = 读会话最后一句话(sid) } catch (e) { log('兜底派活：读会话日志失败（' + (e?.message ?? e) + '）') }
     try { handle?.dispose?.() } catch (e) {}
     if (!出) return { ok: false, error: '派出去的会话没交出结果（日志里没找到回复）' }
     return { ok: true, output: 出 }
@@ -1053,10 +1091,10 @@ export function apply(ctx, config) {
       // ⚠ 父会话得是**活着的 Agent**（接口内部要读 parent.id / parent.session）。
       //   拿不到就重问一次 currentInitiator，还不行就走兜底，别把 undefined 递进去。
       let 父 = parent
-      if (!父 || !父.id) {
+      if (!会话有身份(父)) {
         try { 父 = ctx.agents?.currentInitiator?.() || 父 } catch (e) {}
       }
-      if (!父 || !父.id) {
+      if (!会话有身份(父)) {
         log('没拿到活着的父会话（currentInitiator 空），改用兜底：新建会话派活')
         const 兜2 = await 兜底派活(prompt, 子provider, 子model)
         if (!兜2.ok) {
@@ -1111,6 +1149,10 @@ export function apply(ctx, config) {
       }
     } catch (e) {
       扫描中 = Math.max(0, 扫描中 - 1)
+      // ⭐ 2026-12-01：这条 catch 原来只把 message 拼回去、**一个字都不写日志**，
+      //    于是出错时 duty.log 里干净得像没事发生，只能靠猜。
+      const 栈 = String(e?.stack || '').split(String.fromCharCode(10)).slice(0, 4).join(' | ')
+      log('派子代理失败：' + (e?.message ?? e) + (栈 ? '（' + 栈 + '）' : ''))
       return { ok: false, error: '派子代理失败：' + (e?.message ?? e) }
     }
     let result
@@ -1714,22 +1756,10 @@ export function apply(ctx, config) {
     } finally { verifying = false }
   }
 
-  const sessionIdOf = (session) => {
-    if (!session) return ''
-    for (const k of ['id', 'sessionId', 'key', 'sessionKey', 'sid']) {
-      try { const v = session[k]; if (typeof v === 'string' && v) return v } catch {}
-    }
-    return ''
-  }
-
-  /* ⭐ 2026-10-23：会话 id 有两种写法（`xxx` / `session-xxx`）。
-   *    只按字面比较会出「明明选的是这间，却说它没醒着」这种怪事（speak-up 用户报过同一个坑），
-   *    所以比较一律先去掉前缀。 */
-  const 会话键 = (v) => {
-    const s = String(v == null ? '' : v).trim()
-    return s.startsWith('session-') ? s.slice('session-'.length) : s
-  }
-
+  /* sessionIdOf / 会话键 / 会话有身份 现在都在模块顶层（导出了，能被 tests 直接测）。
+   * ⭐ 2026-10-23：会话 id 有两种写法（`xxx` / `session-xxx`），比较一律先去掉前缀，
+   *    否则会出「明明选的是这间，却说它没醒着」这种怪事（speak-up 用户报过同一个坑）。
+   * ⭐ 2026-12-01：读身份一律走 sessionIdOf，**不要直接读 `agent.id`**。 */
   /* ⭐ 2026-10-23（反馈）：原来只认 `session-` 开头的目录名，
    *    于是别的插件自己建的会话（`bili-whale`、IM 桥的 `im-…`）在下拉里根本选不到。
    *    真正该排掉的只有「裸 UUID」那些（子代理 / 会话内容的中间目录）。 */
@@ -2118,6 +2148,19 @@ export function apply(ctx, config) {
       try { agent = ctx.agents?.get?.(target) } catch {}
     }
     if (!agent) agent = (ctx.agents?.list?.() || []).find((a) => 会话键(sessionIdOf(a.session)) === 会话键(target))
+    /* ⭐ 2026-12-01：这里原来直接 return null —— 于是「DSH 开着、但伙伴住的那个会话没被加载」
+     *    时，自动刷每天到点撞一次墙、整轮作废、额度退回。本机从 11-22 起连续七天一轮没刷成，
+     *    日志里只剩「目标会话现在没醒着」。
+     *    伙伴那间没醒，就临时开一间把这一轮干完：报告照样写进 out/，使用者第二天看文件就是，
+     *    不必非得先把某个对话点开来才算数。 */
+    if (!agent) {
+      const made = await createScanSession()
+      if (made?.agent) {
+        log(谁 + '：目标会话没醒着，这一轮改用临时会话（' + String(made.id).slice(0, 20) + '…）')
+        agent = made.agent
+        target = made.id
+      }
+    }
     if (!agent) { log(谁 + '：目标会话现在没醒着（' + target.slice(0, 20) + '…）—— 先去那儿说句话再等下一轮'); return null }
     if (typeof agent.followup !== 'function') { log(谁 + '：agent 没有 followup'); return null }
     return { target, agent }
