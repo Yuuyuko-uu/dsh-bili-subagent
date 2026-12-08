@@ -418,6 +418,31 @@ export function 会话有身份(x) {
   return Boolean(sessionIdOf(x.session) || sessionIdOf(x))
 }
 
+/**
+ * 自动刷「这一轮没投出去」时，把刚记上的额度退回 —— **只退今天的**。
+ *
+ * ⚠ 2026-12-08（用户报的「今天只跑了 1 轮，界面却显示跑了 5 轮」）：
+ *   跨天第一轮失败时，退回用的是 `bumpState` 之前读到的 `st.count / st.picked`，
+ *   那时 `st.day` 还是**昨天**，count 是昨天的数（比如 4）。`bumpState` 已经把 day 换成今天、
+ *   把计数清零过，于是这 4 就被当成「今天的账」写回去；凌晨真跑成的那一轮再 +1 ⇒ 显示 5 轮，
+ *   剩下几轮额度全被吃掉 —— 中午、晚上都不会再自动跑了。
+ *
+ * 所以退回时一律换算成「今天开始的数」：
+ *   · count / picked 用 `used`（本轮开始前今天已用几轮，跨天时就是 0）；
+ *   · windows / lastRunAt / lastWhy 只在它们属于今天时才退回（否则用今天的空白值）。
+ */
+export function 退额补丁(st, { today = '', used = 0 } = {}) {
+  const 同一天 = String((st && st.day) || '') === String(today || '')
+  const 前 = Math.max(0, Number(used) || 0)
+  return {
+    count: 前,
+    picked: 前,
+    windows: 同一天 ? { ...((st && st.windows) || {}) } : {},
+    lastRunAt: 同一天 ? ((st && st.lastRunAt) || null) : null,
+    lastWhy: 同一天 ? ((st && st.lastWhy) || null) : null,
+  }
+}
+
 export function apply(ctx, config) {
   const pluginDir = dirname(fileURLToPath(import.meta.url))
   // ⭐ 自己的版本号（从 package.json 读，设置页要显示它）
@@ -2347,8 +2372,11 @@ export function apply(ctx, config) {
         if (w && !inValley(now, w)) continue
         const key = `${today}:${k}`
         const rounds = used + 1
-        const before = { windows: st.windows || {}, count: st.count || 0, picked: st.picked || 0, lastRunAt: st.lastRunAt || null, lastWhy: st.lastWhy || null }
-        bumpState({ windows: { ...(st.windows || {}), [key]: true }, count: rounds, picked: rounds, lastRunAt: now.toISOString(), lastWhy: k, retryAfter: 0 })
+        // ⚠ 退回补丁**只用今天的账**（跨天第一轮失败时，st 里还挂着昨天的数）
+        const before = 退额补丁(st, { today, used })
+        // ⚠ windows 是「今天这个窗口跑过了」的标记：跨天时别把昨天的键再并进来
+        //   （bumpState 会清零，这里再 spread 一遍就等于又塞回去了 —— state.json 里越堆越多）
+        bumpState({ windows: { ...(st.day === today ? (st.windows || {}) : {}), [key]: true }, count: rounds, picked: rounds, lastRunAt: now.toISOString(), lastWhy: k, retryAfter: 0 })
         Promise.resolve((async () => {
           let extra = ''
           let box = []
