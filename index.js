@@ -2149,7 +2149,7 @@ export function apply(ctx, config) {
 
   /** 找「伙伴住的那个会话」并拿到 agent —— 自动刷、随叫随到共用这一份。
    *  找不到就返回 null，原因已经写进日志（不留一句看不懂的英文给使用者）。 */
-  const 取目标会话 = async (谁 = '自动刷', 指定 = '') => {
+  const 取目标会话 = async (谁 = '自动刷', 指定 = '', { 允许临时 = false } = {}) => {
     let target = String(指定 || cfg.targetSession || '').trim()
     if (!target) target = pickRecentSession()          // 没选 → 最近聊过的那个
     let agent = null
@@ -2163,12 +2163,13 @@ export function apply(ctx, config) {
       try { agent = ctx.agents?.get?.(target) } catch {}
     }
     if (!agent) agent = (ctx.agents?.list?.() || []).find((a) => 会话键(sessionIdOf(a.session)) === 会话键(target))
-    /* ⭐ 2026-12-01：这里原来直接 return null —— 于是「DSH 开着、但伙伴住的那个会话没被加载」
-     *    时，自动刷每天到点撞一次墙、整轮作废、额度退回。本机从 11-22 起连续七天一轮没刷成，
-     *    日志里只剩「目标会话现在没醒着」。
-     *    伙伴那间没醒，就临时开一间把这一轮干完：报告照样写进 out/，使用者第二天看文件就是，
-     *    不必非得先把某个对话点开来才算数。 */
-    if (!agent) {
+    /* ⭐ 1.0.6：这里原来直接 return null —— 于是「DSH 开着、但伙伴住的那个会话没被加载」
+     *    时，自动刷每到点撞一次墙、整轮作废、额度退回，日志里只剩「目标会话现在没醒着」。
+     *    ⚠ 只有**自动刷**允许临时开一间（`允许临时`）：它的产物是 out/ 里的报告文件，不需要人在场；
+     *      提醒、到点发动态都**不**走这条 —— 提醒开一间临时会话没人应答，白开；
+     *      到点发动态更不该让一间没上下文的会话替她对外发言。
+     *    （PR #9 原本对这三个调用方一律生效，这里收窄成只给自动刷用。） */
+    if (!agent && 允许临时) {
       const made = await createScanSession()
       if (made?.agent) {
         log(谁 + '：目标会话没醒着，这一轮改用临时会话（' + String(made.id).slice(0, 20) + '…）')
@@ -2246,7 +2247,7 @@ export function apply(ctx, config) {
   }
 
   const triggerFeiyuScan = async (why, extra, box) => {
-    const 递 = await 取目标会话('自动刷')
+    const 递 = await 取目标会话('自动刷', '', { 允许临时: true })
     if (!递) return false
     const { target, agent } = 递
     const msg = {
