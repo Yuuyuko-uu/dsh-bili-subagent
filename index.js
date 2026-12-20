@@ -1249,7 +1249,16 @@ export function apply(ctx, config) {
       .replace(/\n{3,}/g, '\n\n')
       .split('\n').filter((x) => x.trim() !== '').join('\n')
     // ⭐ 每一轮的报告都写回报告文件（设置页「看报告」能回看）；「日报写多细=不写」时跳过
-    if (level !== 'off') { try { appendFileSync(reportFileOf(), '\n\n---\n\n' + output + '\n', 'utf8') } catch {} }
+    if (level !== 'off') {
+      try {
+        // 同一份 output 已写过就跳过，避免同轮重试/二次收尾把同一段报告叠成两份。
+        const rpt = reportFileOf()
+        const txt = String(output || '')
+        let has = false
+        try { has = txt.length > 0 && readFileSync(rpt, 'utf8').includes(txt.trim()) } catch { has = false }
+        if (!has) appendFileSync(rpt, '\n\n---\n\n' + output + '\n', 'utf8')
+      } catch {}
+    }
     // ⭐ 2026-10-22：抠出这一轮挑中的 BV —— ① 记「最值得的那条」（三连要用）
     //    ② 每条写一份笔记（reports/<BV>-<日期>.md），以后能查「这条看过没、当时怎么说的」
     try {
