@@ -419,6 +419,7 @@ async def bili_comments(bvid: str, num: int = 30) -> str:
 
     comments = []
     page = 1
+    _seen_rpids = set()  # 跨 置顶 / top_replies / replies 去重
     fetch_error = None
     while len(comments) < num:
         try:
@@ -429,11 +430,48 @@ async def bili_comments(bvid: str, num: int = 30) -> str:
                 order=comment.OrderType.LIKE,
                 credential=cred,
             )
+            # UP 主置顶评论在 upper.top / top_replies 里，不在 replies 里；只在第 1 页补收并按 rpid 去重。
+            if page == 1:
+                pinned_src = []
+                up_top = (resp.get("upper") or {}).get("top")
+                if up_top:
+                    pinned_src.append(up_top)
+                pinned_src.extend(resp.get("top_replies") or [])
+                for t in pinned_src:
+                    rpid = t.get("rpid", 0)
+                    if rpid in _seen_rpids:
+                        continue
+                    _seen_rpids.add(rpid)
+                    member = t.get("member", {})
+                    content = t.get("content", {})
+                    pc = {
+                        "rpid": rpid,
+                        "user": member.get("uname", ""),
+                        "content": content.get("message", ""),
+                        "like": t.get("like", 0),
+                        "reply_count": t.get("rcount", 0),
+                        "time": t.get("ctime", 0),
+                        "pinned": True,
+                    }
+                    subs = []
+                    for sub in (t.get("replies") or [])[:2]:
+                        subs.append({
+                            "user": sub.get("member", {}).get("uname", ""),
+                            "content": sub.get("content", {}).get("message", ""),
+                            "like": sub.get("like", 0),
+                        })
+                    if subs:
+                        pc["top_replies"] = subs
+                    comments.append(pc)
             replies = resp.get("replies") or []
             if not replies:
                 break
 
             for r in replies:
+                _rp = r.get("rpid", 0)
+                if _rp in _seen_rpids:
+                    continue  # 已由置顶收录
+                _seen_rpids.add(_rp)
                 member = r.get("member", {})
                 content = r.get("content", {})
                 c = {
