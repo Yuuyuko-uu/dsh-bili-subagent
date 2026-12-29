@@ -36,11 +36,22 @@ window.__ModuleLoader__.load({
 
     const API = '/api/bili-duty'
     /* ⚠️ 原来 jget/jpost 直接 .json()、从不看 res.ok ⇒ HTTP 500 的 {ok:false,error}
-     *    会被调用方当成「已保存 / 成功」，绿色提示把故障盖掉。（2026-10-16 审查修） */
+     *    会被调用方当成「已保存 / 成功」，绿色提示把故障盖掉。（2026-10-16 审查修）
+     * ⭐ 1.0.8：先读文本再 JSON.parse。空体 / 非 JSON 以前在 Chrome 里只抛一句
+     *    「Failed to execute 'json' on 'Response': Unexpected end of JSON input」——
+     *    看不出是哪个接口、状态码是什么。DSH 0.4 后如果路由没挂上，就是这种空响应。
+     *    现在说清 HTTP 状态和接口路径；正常 JSON 原样返回。 */
     const asJson = async (res) => {
-      if (res.ok) return res.json()
-      const why = res.status === 401 ? '（未登录 / 没权限）' : res.status === 403 ? '（被宿主拦了）' : ''
-      throw new Error('HTTP ' + res.status + why)
+      let text = ''
+      try { text = await res.text() } catch (e) { throw new Error('HTTP ' + res.status + ' 读取响应失败（' + (e?.message || e) + '）') }
+      if (!res.ok) {
+        const why = res.status === 401 ? '（未登录 / 没权限）' : res.status === 403 ? '（被宿主拦了）' : ''
+        let 详情 = ''
+        try { 详情 = String(JSON.parse(text)?.error || '').slice(0, 120) } catch {}
+        throw new Error('HTTP ' + res.status + why + (详情 ? '：' + 详情 : ''))
+      }
+      if (!text.trim()) throw new Error('HTTP ' + res.status + ' 空响应（接口可能没挂上 / DSH 版本不兼容）')
+      try { return JSON.parse(text) } catch { throw new Error('HTTP ' + res.status + ' 返回的不是 JSON：' + text.slice(0, 80)) }
     }
     const jget = async (p) => asJson(await fetch(API + p, { credentials: 'same-origin' }))
     const jpost = async (p, body) => asJson(await fetch(API + p, {
@@ -1138,9 +1149,13 @@ input[type="time"][data-bd-input],input[type="date"][data-bd-input],input[type="
       React.useEffect(() => {
         let 活 = true
         fetch(API + '/cards', { credentials: 'same-origin' })
-          .then((r) => r.json())
+          .then(asJson)
           .then((j) => { if (活) setList((j && j.cards) || []) })
-          .catch(() => { if (活) setList([]) })
+          .catch((e) => {
+            // 1.0.8：不再静默吞掉空响应 / 解析错误 —— 留一行诊断，卡片区照常显示空
+            try { console.warn('[bili-duty] 刷过的视频加载失败：' + (e?.message || e)) } catch {}
+            if (活) setList([])
+          })
         return () => { 活 = false }
       }, [])
       const 全 = list || []

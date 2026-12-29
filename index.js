@@ -25,10 +25,8 @@ const defineTool = hostDeps.defineTool
 import { spawn } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
-import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
-import * as zlib from 'node:zlib'
 import { McpClient } from './lib/mcp.mjs'
 import { verifyRecent, appendVerifyToReport } from './lib/verify.mjs'
 import { 记刷过的, 最近看过的 } from './lib/seen.mjs'
@@ -37,7 +35,8 @@ import { loginStart, loginPoll, saveCredential, renderQrPng } from './lib/login.
 import { ensureUv } from './lib/uvfetch.mjs'
 import { restorePythonPath, venvPythonPath } from './lib/platform-runtime.mjs'
 import { createSelfUpdate } from './lib/selfupdate.mjs'
-import { readWatchUnread, readAtReplies, deliverWatchBatch, createWatchTick, 私信有新, 要不要看提醒 } from './lib/watch.mjs'
+import { readWatchUnread, readAtReplies, deliverWatchBatch, createWatchTick, 私信有新, 要不要看提醒, 私信键, 私信递过, 私信记进收件账 } from './lib/watch.mjs'
+import { 报告块, 报告已写过 } from './lib/report.mjs'
 
 export const name = 'bili-scroll'
 export const inject = ['webServer', 'tools', 'settings', 'subagents', 'agents', 'llm']
@@ -970,109 +969,6 @@ export function apply(ctx, config) {
     ].filter((x) => x !== '').join(String.fromCharCode(10))
   }
 
-  // ⭐ 2026-11-03：老版本 DSH 没有 subagents.startActivation（用户实报：
-  //   ctx.subagents.startActivation is not a function）。没有就走老办法 ——
-  //   新建一个会话、把提示词递进去、等它说完、再从它自己的日志里把回复捞出来。
-  const 家目录 = process.env.DSH_HOME || join(homedir(), '.dsh')
-
-  const 读会话最后一句话 = (sid) => {
-    try {
-      const 根 = join(家目录, 'sessions')
-      for (const ws of readdirSync(根, { withFileTypes: true })) {
-        const p = join(根, ws.name, sid, 'session.v4.jsonl.zstd')
-        if (!existsSync(p)) continue
-        const 缓 = readFileSync(p)
-        const 帧们 = []
-        for (let i = 0; i + 4 <= 缓.length; i++) {
-          if (缓[i] === 0x28 && 缓[i + 1] === 0xb5 && 缓[i + 2] === 0x2f && 缓[i + 3] === 0xfd) 帧们.push(i)
-        }
-        let 最后 = ''
-        for (let k = 0; k < 帧们.length; k++) {
-          const 段 = 缓.subarray(帧们[k], k + 1 < 帧们.length ? 帧们[k + 1] : 缓.length)
-          let 文 = ''
-          try {
-            文 = zlib.zstdDecompressSync(段).toString('utf8')
-          } catch (e) {
-            continue
-          }
-          for (const 行 of 文.split(String.fromCharCode(10))) {
-            if (!行.trim()) continue
-            let e
-            try {
-              e = JSON.parse(行)
-            } catch (err) {
-              continue
-            }
-            if (e.type !== 'assistant/message') continue
-            const c = e.data && e.data.message && e.data.message.content
-            const t = (Array.isArray(c) ? c : []).filter((x) => x && x.type === 'text').map((x) => x.text).join('')
-            if (t && t.trim()) 最后 = t
-          }
-        }
-        return 最后
-      }
-    } catch (e) {}
-    return ''
-  }
-
-  const 兜底派活 = async (prompt, 子provider, 子model) => {
-    if (typeof ctx.agents?.create !== 'function') {
-      return { ok: false, error: '这台 DSH 既没有 startActivation，也不能新建会话 —— 派不了' }
-    }
-    const sid = 'session-' + randomUUID()
-    let handle = null
-    try {
-      handle = await ctx.agents.create({
-        sessionId: sid,
-        meta: { cwd: stateDir },
-        ...(子provider && 子model ? { agentOptions: { provider: 子provider, model: 子model } } : {}),
-      })
-    } catch (e) {
-      return { ok: false, error: '新建会话失败：' + (e?.message ?? e) }
-    }
-    const agent = handle && handle.agent
-    if (!agent || typeof agent.followup !== 'function') {
-      try { handle?.dispose?.() } catch (e) {}
-      return { ok: false, error: '新会话没起来' }
-    }
-    let 完了 = false
-    const 等 = new Promise((res) => {
-      try {
-        agent.ctx.on('agent/turn-stopping', () => {
-          if (完了) return
-          完了 = true
-          setTimeout(res, 1200)
-        })
-      } catch (e) {}
-      setTimeout(() => {
-        if (!完了) {
-          完了 = true
-          res()
-        }
-      }, 15 * 60_000)
-    })
-    try {
-      await agent.followup({
-        id: randomUUID(),
-        role: 'user',
-        content: [{ type: 'text', text: prompt }],
-        source: { kind: 'plugin:bili-scan' },
-      })
-    } catch (e) {
-      try { handle?.dispose?.() } catch (err) {}
-      return { ok: false, error: '派活失败：' + (e?.message ?? e) }
-    }
-    await 等
-    // ⚠️ 2026-12-01：这里原来写的是「读会话日志最后一句话」，但真正定义的函数叫
-    //    「读会话最后一句话」（少两个字）⇒ 每次走到兜底派活都抛 ReferenceError，
-    //    而且这一句没被 try 包住，直接把整条 bili_scan 打成"派子代理失败"。
-    let 出 = ''
-    try { 出 = 读会话最后一句话(sid) } catch (e) { log('兜底派活：读会话日志失败（' + (e?.message ?? e) + '）') }
-    try { handle?.dispose?.() } catch (e) {}
-    if (!出) return { ok: false, error: '派出去的会话没交出结果（日志里没找到回复）' }
-    return { ok: true, output: 出 }
-  }
-
   const scanWith = async (parent, direction, exec, bvid = '') => {
     const dir = String(direction || '').trim()
       || (Array.isArray(cfg.keywords) ? cfg.keywords.filter(Boolean).join(' ') : '')
@@ -1135,13 +1031,11 @@ export function apply(ctx, config) {
         try { 父 = ctx.agents?.currentInitiator?.() || 父 } catch (e) {}
       }
       if (!会话有身份(父)) {
-        log('没拿到活着的父会话（currentInitiator 空），改用兜底：新建会话派活')
-        const 兜2 = await 兜底派活(prompt, 子provider, 子model)
-        if (!兜2.ok) {
-          扫描中 = Math.max(0, 扫描中 - 1)
-          return { ok: false, error: 兜2.error }
-        }
-        return { ok: true, report: 兜2.output, hint: '' }
+        // ⭐ 1.0.8：不再另开临时会话来跑 bili_scan —— 自动刷就是用子代理去刷 B站。
+        //   没有活着的父会话就明说，让调用方知道要先把目标会话叫醒（取目标会话 会自动 resume）。
+        扫描中 = Math.max(0, 扫描中 - 1)
+        log('没拿到活着的父会话（currentInitiator 空），子代理派不出去')
+        return { ok: false, error: '没拿到活着的父会话，派不了子代理（请先让目标会话醒着）' }
       }
       const 基 = {
         provider: 'spawn',
@@ -1178,14 +1072,10 @@ export function apply(ctx, config) {
         }
       }
       if (!run) {
-        // 所有形状都不行 → 兜底新建会话，别让整个 bili_scan 挂掉
-        log('子代理接口都试过了（' + (试们.join(' / ') || '一个都没有') + '），改用兜底：新建会话派活' + (最后错 ? '（最后一句错：' + 最后错 + '）' : ''))
-        const 兜3 = await 兜底派活(prompt, 子provider, 子model)
-        if (!兜3.ok) {
-          扫描中 = Math.max(0, 扫描中 - 1)
-          return { ok: false, error: 兜3.error }
-        }
-        return { ok: true, report: 兜3.output, hint: '' }
+        // ⭐ 1.0.8：所有子代理接口形状都试过还不行 → 明说失败，不再兜底新建临时会话。
+        扫描中 = Math.max(0, 扫描中 - 1)
+        log('子代理接口都试过了（' + (试们.join(' / ') || '一个都没有') + '），派不出去' + (最后错 ? '（最后一句错：' + 最后错 + '）' : ''))
+        return { ok: false, error: '子代理接口派不出活' + (最后错 ? '：' + 最后错 : '（这台 DSH 没有可用的子代理接口）') }
       }
     } catch (e) {
       扫描中 = Math.max(0, 扫描中 - 1)
@@ -1252,11 +1142,12 @@ export function apply(ctx, config) {
     if (level !== 'off') {
       try {
         // 同一份 output 已写过就跳过，避免同轮重试/二次收尾把同一段报告叠成两份。
+        // ⭐ 1.0.8：只认**完整的那一块**（分隔符 + 原文 + 换行），不再拿 output.trim() 做子串匹配 ——
+        //   上一轮的长报告里如果正好含一句短话，下一轮真写出同一句短话会被误判成重复而吞掉。
         const rpt = reportFileOf()
-        const txt = String(output || '')
-        let has = false
-        try { has = txt.length > 0 && readFileSync(rpt, 'utf8').includes(txt.trim()) } catch { has = false }
-        if (!has) appendFileSync(rpt, '\n\n---\n\n' + output + '\n', 'utf8')
+        let 旧文 = ''
+        try { 旧文 = readFileSync(rpt, 'utf8') } catch {}
+        if (!报告已写过(旧文, output)) appendFileSync(rpt, 报告块(output), 'utf8')
       } catch {}
     }
     // ⭐ 2026-10-22：抠出这一轮挑中的 BV —— ① 记「最值得的那条」（三连要用）
@@ -1867,66 +1758,12 @@ export function apply(ctx, config) {
     } catch { return '' }
   }
 
-  // ⭐ 最后兜底：一个可用会话都没有时，新建一个（用完就收，别一直占着）
-  //
-  // ⚠⚠ 2026-10-24 修（用户报错）：
-  //   `本轮运行失败  agent "session-…" has no provider/model: set AgentOptions.provider and
-  //    AgentOptions.model or supply both via the agent/request waterfall`
-  //   真因：这里新建 agent 时**没给模型**。宿主不会替它猜，于是一开跑就失败。
-  //   只有「设置里没选目标会话、又没任何聊过的会话」时才会走到这条路，所以大部分人碰不到。
-  //   → 现在按三级取模型：① 设置里的子代理模型 ② 当前/最近会话正在用的模型 ③ 都没有就**不建**，
-  //     并写清楚该去哪儿设，别丢给用户一句看不懂的英文。
-  const 取兜底模型 = () => {
-    const p = String(cfg.subProvider || '').trim()
-    const m = String(cfg.subModel || '').trim()
-    if (p && m) return { provider: p, model: m }
-    try {
-      const 参照 =
-        (typeof ctx.agents?.currentInitiator === 'function' ? ctx.agents.currentInitiator() : null) ||
-        ((typeof ctx.agents?.list === 'function' ? ctx.agents.list() : []) || [])[0]
-      const c = 参照?.session?.requestHeader?.()?.config
-      if (c && c.provider && c.model) return { provider: c.provider, model: c.model }
-    } catch { /* 拿不到就算了 */ }
-    return null
-  }
-
-  const createScanSession = async () => {
-    if (typeof ctx.agents?.create !== 'function') return { id: '', agent: null }
-    try {
-      const 模型 = 取兜底模型()
-      if (!模型) {
-        log('自动刷：没有可用会话，想临时建一个，但**不知道该用哪个模型**（设置里的子代理模型是空的，也没有活着的会话可参照）')
-        log('   → 去设置 → 刷B站：「自动刷在哪个会话」挑一个，或者在「派子代理刷的模型」里选一个')
-        return { id: '', agent: null }
-      }
-      const sid = 'session-' + randomUUID()
-      const handle = await ctx.agents.create({
-        sessionId: sid,
-        meta: { cwd: stateDir },
-        agentOptions: { provider: 模型.provider, model: 模型.model },
-      })
-      const agent = handle?.agent || null
-      let done = false
-      const dispose = () => {
-        if (done) return
-        done = true
-        try { handle?.dispose?.() } catch {}
-      }
-      // 这一轮结束后再收（留 30 秒给收尾），另外兜一个 20 分钟上限
-      try { agent?.ctx?.on?.('agent/turn-stopping', () => setTimeout(dispose, 30_000)) } catch {}
-      setTimeout(dispose, 20 * 60_000)
-      log('自动刷：没有可用会话，临时新建了一个（' + sid.slice(0, 20) + '…）')
-      return { id: sid, agent }
-    } catch (e) {
-      log('自动刷：新建会话失败（' + (e?.message ?? e) + '）')
-      return { id: '', agent: null }
-    }
-  }
-
   // ── 收到的 @ / 回复 ─────────────────────────────────────────────────
   //  ⭐ 设计：**宿主只负责「让她知道有人找」，回不回、怎么回是她自己的事。**
   //     不派子代理代回（那会变人机味）；不强制、不评分、不替她措辞。
   const inboxFile = join(stateDir, 'inbox.json')
+  // ⭐ 1.0.8：watch.json 也是私信去重的一本账（和 inbox.json 互相认）；提到这里让 pickInbox 也能读。
+  const watchFile = join(stateDir, 'watch.json')
 
   // ⭐ 返回 null = **不过滤**（谁都理）；返回 Set = 只理名单里这些人。
   //    ⚠️ 一开始是"留空就只理 dmUid"，可「别人回了我的评论」这条路的发送者**永远是别人**，
@@ -2025,6 +1862,9 @@ export function apply(ctx, config) {
     const who = inboxTargets()   // null = 谁都理
     const box = readJson(inboxFile, { seen: {} })
     if (!box.seen || typeof box.seen !== 'object') box.seen = {}
+    // ⭐ 1.0.8：watch.json 里递过的私信也算「提过」—— 旧的 watch 记录没写进 inbox.json，
+    //   不认这本账的话，升级后还会把同一批私信再递一遍。
+    const watchSeen = (readJson(watchFile, { seen: {} }) || {}).seen || {}
     const out = []
     // ⭐ 一天最多回「别人」几条：自己 @ 自己的不算额度（那是必须回的）
     const 自己号 = Number(cfg.dmUid || 0)
@@ -2035,6 +1875,7 @@ export function apply(ctx, config) {
       统计.拉到++
       if (who && !who.has(String(it.mid || ''))) { 统计.名单外++; continue }   // 填了名单 = 只理这些人；留空 = 谁都理
       const k = 收件键(it)
+      if (it.kind === 'dm' && 私信递过(watchSeen, {}, k)) { 统计.提过++; continue }
       const rec = box.seen[k] || { n: 0, replied: false }
       if (rec.replied) { 统计.回过++; continue }                            // 回过了就不再提
       if (!手动 && cfg.inboxOnceOnly && rec.n >= 1) { 统计.提过++; continue }   // 「同一条只提醒一次」
@@ -2181,37 +2022,63 @@ export function apply(ctx, config) {
     return 段.join(String.fromCharCode(10) + String.fromCharCode(10))
   }
 
+  /**
+   * ⭐ 1.0.8：自动唤醒 —— 目标会话只是「没加载」，不是不存在。
+   *   DSH 重启 / 网页没点开那间会话时，ctx.agents.get() 拿不到 agent；
+   *   以前靠临时新建一间会话兜底（会出现一个没上下文的陌生会话，而且她看不到）。
+   *   现在用官方的 ctx.agents.resume({ resumeSessionId }) 把**原来那间**会话加载回来，
+   *   再照常 followup。拿到的 AgentHandle 要留着（dispose 了就又睡了），插件卸载时一起收。
+   *   旧版 DSH 没有 agents.resume 时返回 null，不抛。
+   */
+  const 唤醒句柄 = new Map()
+  const 唤醒中 = new Map()
+  async function 自动唤醒会话(target) {
+    if (typeof ctx.agents?.resume !== 'function') return null
+    const k = 会话键(target)
+    if (唤醒中.has(k)) return 唤醒中.get(k)
+    const 工作 = (async () => {
+      try {
+        const handle = await ctx.agents.resume({ resumeSessionId: target })
+        const a = handle?.agent || null
+        if (a) {
+          唤醒句柄.set(k, handle)
+          log('自动唤醒：目标会话醒过来了（' + String(target).slice(0, 20) + '…）')
+        }
+        return a
+      } catch (e) {
+        log('自动唤醒失败（' + String(target).slice(0, 20) + '…）：' + (e?.message ?? e))
+        return null
+      } finally {
+        唤醒中.delete(k)
+      }
+    })()
+    唤醒中.set(k, 工作)
+    return 工作
+  }
+  try {
+    ctx.effect(() => () => {
+      for (const h of 唤醒句柄.values()) {
+        try { Promise.resolve(h?.dispose?.()).catch(() => {}) } catch {}
+      }
+      唤醒句柄.clear()
+      唤醒中.clear()
+    }, 'bili-duty: 自动唤醒的会话')
+  } catch {}
+
   /** 找「伙伴住的那个会话」并拿到 agent —— 自动刷、随叫随到共用这一份。
    *  找不到就返回 null，原因已经写进日志（不留一句看不懂的英文给使用者）。 */
-  const 取目标会话 = async (谁 = '自动刷', 指定 = '', { 允许临时 = false } = {}) => {
+  const 取目标会话 = async (谁 = '自动刷', 指定 = '') => {
     let target = String(指定 || cfg.targetSession || '').trim()
     if (!target) target = pickRecentSession()          // 没选 → 最近聊过的那个
-    let agent = null
-    if (!target) {
-      const made = await createScanSession()           // 实在没有 → 临时新建
-      target = made.id
-      agent = made.agent
-    }
     if (!target) { log(谁 + '：找不到可用的目标会话（请在设置里选一个会话）'); return null }
-    if (!agent) {
-      try { agent = ctx.agents?.get?.(target) } catch {}
-    }
+    let agent = null
+    try { agent = ctx.agents?.get?.(target) } catch {}
     if (!agent) agent = (ctx.agents?.list?.() || []).find((a) => 会话键(sessionIdOf(a.session)) === 会话键(target))
-    /* ⭐ 1.0.6：这里原来直接 return null —— 于是「DSH 开着、但伙伴住的那个会话没被加载」
-     *    时，自动刷每到点撞一次墙、整轮作废、额度退回，日志里只剩「目标会话现在没醒着」。
-     *    ⚠ 只有**自动刷**允许临时开一间（`允许临时`）：它的产物是 out/ 里的报告文件，不需要人在场；
-     *      提醒、到点发动态都**不**走这条 —— 提醒开一间临时会话没人应答，白开；
-     *      到点发动态更不该让一间没上下文的会话替她对外发言。
-     *    （PR #9 原本对这三个调用方一律生效，这里收窄成只给自动刷用。） */
-    if (!agent && 允许临时) {
-      const made = await createScanSession()
-      if (made?.agent) {
-        log(谁 + '：目标会话没醒着，这一轮改用临时会话（' + String(made.id).slice(0, 20) + '…）')
-        agent = made.agent
-        target = made.id
-      }
-    }
-    if (!agent) { log(谁 + '：目标会话现在没醒着（' + target.slice(0, 20) + '…）—— 先去那儿说句话再等下一轮'); return null }
+    /* ⭐ 1.0.8：没醒着就**自动唤醒原来那间**，不再临时新建会话。
+     *   （1.0.6 曾临时新建一个会话兜底 —— 那会出现一个没有上下文的新对话；
+     *     自动刷本来就该用子代理去刷 B站，不该另起炉灶。） */
+    if (!agent) agent = await 自动唤醒会话(target)
+    if (!agent) { log(谁 + '：目标会话现在没醒着（' + target.slice(0, 20) + '…）—— 自动唤醒也没成功，下一轮再试'); return null }
     if (typeof agent.followup !== 'function') { log(谁 + '：agent 没有 followup'); return null }
     return { target, agent }
   }
@@ -2281,7 +2148,7 @@ export function apply(ctx, config) {
   }
 
   const triggerFeiyuScan = async (why, extra, box) => {
-    const 递 = await 取目标会话('自动刷', '', { 允许临时: true })
+    const 递 = await 取目标会话('自动刷')
     if (!递) return false
     const { target, agent } = 递
     const msg = {
@@ -2433,7 +2300,7 @@ export function apply(ctx, config) {
   //     所以先问一个最小的「未读数」（一个请求、几百字节），数字变了才去读具体是谁说了什么。
   //     不能每跳都把私信列表全拉一遍 —— 那既不省流量，也更容易被风控。
   //  ⚠️ 这只是**通知**，不是代回：回不回、怎么回、要不要看视频，都是她自己的事。
-  const watchFile = join(stateDir, 'watch.json')
+  // （watchFile 的定义提到了上面 inboxFile 旁边 —— 两本账要互相读）
 
   const 提醒间隔毫秒 = () => 钳提醒间隔(cfg.watchInterval) * 1000
   const 现在是谷时 = (now) => inValley(now, WINDOWS.noon) || inWindow(now, WINDOWS.night)
@@ -2462,6 +2329,9 @@ export function apply(ctx, config) {
   async function 收私信(feed, 会话们) {
     const box = readJson(watchFile, { seen: {} })
     if (!box.seen || typeof box.seen !== 'object') box.seen = {}
+    // ⭐ 1.0.8：也看 inbox.json —— 谷时自动刷先递过的私信，随叫随到别再递第二遍
+    const 收件盒 = readJson(inboxFile, { seen: {} })
+    const 收件已见 = (收件盒 && 收件盒.seen && typeof 收件盒.seen === 'object') ? 收件盒.seen : {}
     // ⭐ 0.9.4：门槛那边已经读过会话列表了（为了不看汇总那个假 0），这里直接复用，别读两遍
     let 列表 = Array.isArray(会话们) ? 会话们 : null
     if (!列表) {
@@ -2483,10 +2353,12 @@ export function apply(ctx, config) {
       }
       for (const m of msgs) {
         if (Number(m.from_uid) !== Number(s.talker_uid)) continue     // 只理别人发过来的
-        const k = 'dm:' + String(m.key || m.ts)
-        if (box.seen[k]) continue
+        const k = 私信键(m)
+        // ⭐ 1.0.8：两本账任一本记过就跳过（键和自动刷那边完全一样：dm:<key>）
+        if (私信递过(box.seen, 收件已见, k)) continue
         feed.push({
           键: k,
+          mid: Number(s.talker_uid) || 0,
           谁: String(s.nick || '') || ('UID ' + s.talker_uid),
           内容: 剪短发(m.text),
           bv: String(m.bv || ''),
@@ -2613,6 +2485,10 @@ export function apply(ctx, config) {
           }
           box.lastAt = Date.now()
           writeJson(watchFile, box)
+          // ⭐ 1.0.8：watch 递出去的私信**也记进 inbox.json**（@ / 回复早就这么做）。
+          //   不然谷时自动刷只查 inbox.json 的 seen，会把同一条未读私信再当「私信转来的」递一遍。
+          try { commitInbox(sentPrivate.map(私信记进收件账)) }
+          catch (e) { log('提醒：私信记进收件账失败 ' + (e?.message ?? e)) }
         }
         if (sentMentions.length) commitInbox(sentMentions.map((x) => x.原始))
 
