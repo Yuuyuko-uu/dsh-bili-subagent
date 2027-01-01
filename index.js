@@ -167,6 +167,8 @@ export const Config = !z ? undefined : z.object({
   perScan: z.natural().default(1).extra('volatile', true),
   /** ⭐ 自动刷在哪个会话触发（留空 = 自动挑最近聊过的那个会话） */
   targetSession: z.string().default('').extra('volatile', true),
+  /** ⭐ 会话黑名单：名单里的会话不接收自动刷 / 到点动态 / 提醒（留空 = 不屏蔽）。session-… 与裸 uuid 两种写法都认 */
+  sessionBlacklist: z.array(z.string()).default([]).extra('volatile', true),
   /** ⭐ 主人的称呼（提示词里所有称呼都跟这个走） */
   ownerName: z.string().default('你').extra('volatile', true),
   /** ⭐ 子代理的人设+流程提示词（占位符 {owner}/{direction}/{n}） */
@@ -503,6 +505,7 @@ export function apply(ctx, config) {
     subProvider: '', subModel: '',
     perScan: 1,
     targetSession: '',
+    sessionBlacklist: [],
     ownerName: '你',
     scanPrompt: SCAN_PROMPT_TMPL,
     hintPrompt: HINT_TMPL,
@@ -1710,6 +1713,14 @@ export function apply(ctx, config) {
     try { return readdirSync(p, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name) } catch { return [] }
   }
 
+  // ⭐ 会话黑名单：名单里的会话不接收自动刷 / 到点动态 / 提醒。
+  //    判据统一走 会话键（两种 id 写法等价）；名单为空时零开销。
+  const 在黑名单 = (sid) => {
+    const k = 会话键(sid)
+    if (!k) return false
+    return (cfg.sessionBlacklist || []).some((x) => 会话键(x) === k)
+  }
+
   const pickRecentSession = () => {
     try {
       const base = join(dirname(stateDir), 'storages')
@@ -1742,6 +1753,7 @@ export function apply(ctx, config) {
           //   按「看起来像 uuid 就跳过」会正好把「未分组」那批筛掉。
           //   有没有日志才是判据（下一条）。
           if (archived.has(sid)) continue
+          if (在黑名单(sid)) continue
           if (!existsSync(join(sessRoot, ws, sid, 'session.v4.jsonl.zstd'))) continue
           let at = 0
           let blank = false
@@ -2070,6 +2082,10 @@ export function apply(ctx, config) {
   const 取目标会话 = async (谁 = '自动刷', 指定 = '') => {
     let target = String(指定 || cfg.targetSession || '').trim()
     if (!target) target = pickRecentSession()          // 没选 → 最近聊过的那个
+    if (target && 在黑名单(target)) {
+      log(谁 + '：目标会话在黑名单里，本轮跳过（' + 会话键(target).slice(0, 20) + '…）')
+      return null
+    }
     if (!target) { log(谁 + '：找不到可用的目标会话（请在设置里选一个会话）'); return null }
     let agent = null
     try { agent = ctx.agents?.get?.(target) } catch {}
