@@ -186,6 +186,7 @@ input[type="time"][data-bd-input],input[type="date"][data-bd-input],input[type="
       const [dynamicPrompt, setDynamicPrompt] = React.useState(null) // 到点发动态时派过去的那段话（可改）
       const [cfgDefaults, setCfgDefaults] = React.useState(null)      // 服务端给的默认文案（「恢复默认」用）
       const [targetSession, setTargetSession] = React.useState(null) // 自动刷在哪个会话触发
+      const [sessionBlacklist, setSessionBlacklist] = React.useState(null) // 会话黑名单（textarea 草稿，一行一个 id）
       const [minViews, setMinViews] = React.useState(null)           // 门槛：最低播放量（0 = 不过滤）
       const [minAgeDays, setMinAgeDays] = React.useState(null)       // 门槛：至少发布几天（0 = 不过滤）
       const [sessions, setSessions] = React.useState(null)          // 会话列表（下拉用）
@@ -236,6 +237,7 @@ input[type="time"][data-bd-input],input[type="date"][data-bd-input],input[type="
         if (cfg && commentPrompt === null) setCommentPrompt(cfg.commentPrompt || '')
         if (cfg && dynamicPrompt === null) setDynamicPrompt(cfg.dynamicPrompt || '')
         if (cfg && targetSession === null) setTargetSession(cfg.targetSession || '')
+        if (cfg && sessionBlacklist === null) setSessionBlacklist((cfg.sessionBlacklist || []).join('\n'))
         if (cfg && minViews === null) setMinViews(String(cfg.minViews ?? 0))
         if (cfg && minAgeDays === null) setMinAgeDays(String(cfg.minAgeDays ?? 0))
         // ⚠ 0.9.6：这四个以前**漏在这一段回填里** —— 输入框的 value 绑的是 null
@@ -666,6 +668,26 @@ input[type="time"][data-bd-input],input[type="date"][data-bd-input],input[type="
           },
             h('option', { value: '' }, '（不选 = 自动挑最近聊过的）'),
             ...((sessions || []).map((s) => h('option', { value: s.id }, s.title + '（' + s.id.slice(0, 14) + '…）'))))),
+        /* ── 会话黑名单 ── */
+        h('div', { 'data-bd-sec': '', 'data-bd-in': 'daily' },
+          h('div', { 'data-bd-h': '' }, '会话黑名单'),
+          h('div', { 'data-bd-note': '' }, '名单里的会话不接收自动刷 / 到点动态 / 提醒；自动挑会话时也会跳过它们。一行一个会话 id（session-… 或裸 uuid 都认），留空 = 不屏蔽。改完点「保存黑名单」。'),
+          h('textarea', {
+            'data-bd-input': '', rows: 4,
+            value: sessionBlacklist ?? '',
+            placeholder: '（留空 = 不屏蔽任何会话）',
+            onChange: (e) => setSessionBlacklist(e.target.value),
+          }),
+          h('div', { 'data-bd-row': '' },
+            h('button', {
+              'data-bd-btn': '',
+              onClick: () => {
+                const nl = String.fromCharCode(10)
+                const lines = String(sessionBlacklist || '').split(String.fromCharCode(13)).join('').split(nl)
+                const arr = [...new Set(lines.map((x) => x.trim()).filter(Boolean))]
+                patch({ sessionBlacklist: arr }, '会话黑名单（' + arr.length + ' 条）')
+              },
+            }, '保存黑名单'))),
 
         /* ── 刷过的视频（卡片墙） ── */
         h('div', { 'data-bd-sec': '', 'data-bd-in': 'cards' },
